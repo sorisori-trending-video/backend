@@ -1,0 +1,21 @@
+import dotenv from "dotenv";
+dotenv.config();
+
+function cleanEnvString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function cleanAccessToken(value: unknown): string {
+  const raw = cleanEnvString(value);
+  // 종종 환경변수에 "Bearer ..." 형태로 넣는 경우가 있어 방어적으로 제거합니다.
+  return raw.replace(/^Bearer\s+/i, "");
+}
+
+export const ENV = {
+  PORT: Number(process.env.PORT || 3001),
+  APIFY_TOKEN: cleanEnvString(process.env.APIFY_TOKEN),
+  TIKTOK_CREATIVE_CENTER_COOKIES: cleanEnvString(process.env.TIKTOK_CREATIVE_CENTER_COOKIES),
+  IG_GRAPH_ACCESS_TOKEN: cleanAccessToken(process.env.IG_GRAPH_ACCESS_TOKEN),
+  IG_USER_ID: cleanEnvString(process.env.IG_USER_ID),
+  CACHE_TTL_SECONDS: Number(process.env.CACHE_TTL_SECONDS || 300),
+};
