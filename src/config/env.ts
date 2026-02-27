@@ -18,4 +18,7 @@ export const ENV = {
   IG_GRAPH_ACCESS_TOKEN: cleanAccessToken(process.env.IG_GRAPH_ACCESS_TOKEN),
   IG_USER_ID: cleanEnvString(process.env.IG_USER_ID),
   CACHE_TTL_SECONDS: Number(process.env.CACHE_TTL_SECONDS || 300),
+  OPENAI_API_KEY: cleanEnvString(process.env.OPENAI_API_KEY),
+  SORISORI_API_BASE: cleanEnvString(process.env.SORISORI_API_BASE || "https://api2.sorisori.ai"),
+  SORISORI_API_KEY: cleanEnvString(process.env.SORISORI_API_KEY),
 };

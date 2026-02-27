@@ -1,4 +1,12 @@
 import { ENV } from "../config/env";
+import {
+  VIDEO_FORMAT_RULES,
+  VIDEO_PROMPT_SYSTEM,
+  VIDEO_REFERENCE_IMAGE_INSTRUCTIONS,
+  VIDEO_REFERENCE_VIDEO_ONLY,
+  VIDEO_STYLE_VIRAL,
+} from "../constants/videoPrompt";
+import OpenAI from "openai";
 import sharp from "sharp";
 import decodeHeic from "heic-decode";
 import {
@@ -113,6 +121,19 @@ function pickTiktokThumbnail(it: any): string | null {
 function pickAnyString(...candidates: unknown[]): string | null {
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c;
+  }
+  return null;
+}
+
+function pickAnyNumber(...candidates: unknown[]): number | null {
+  for (const c of candidates) {
+    if (typeof c === "number" && Number.isFinite(c)) return c;
+    if (typeof c === "string") {
+      const normalized = c.replace(/,/g, "").trim();
+      if (!normalized) continue;
+      const n = Number(normalized);
+      if (Number.isFinite(n)) return n;
+    }
   }
   return null;
 }
@@ -264,12 +285,13 @@ export async function postTiktokScraper(req: any, res: any) {
       dateRange,
       location,
       sortType,
-      maxItems: 30,
+      maxItems: 60,
     });
 
-    const items = (rawItems ?? []).map((it: any) => {
+    const mapped = (rawItems ?? []).map((it: any) => {
       const channelUsername = pickAnyString(it?.channel?.username, it?.["channel.username"]);
       const channelAvatar = pickAnyString(it?.channel?.avatar, it?.["channel.avatar"]);
+      const channelFollowers = pickAnyNumber(it?.channel?.followers, it?.["channel.followers"]);
 
       const videoUrl = pickAnyString(it?.video?.url, it?.["video.url"]);
       const videoCover = pickAnyString(it?.video?.cover, it?.["video.cover"]);
@@ -287,15 +309,274 @@ export async function postTiktokScraper(req: any, res: any) {
         postPage: pickAnyString(it?.postPage) ?? null,
         "channel.username": channelUsername,
         "channel.avatar": channelAvatar,
+        "channel.followers": channelFollowers,
         "video.url": videoUrl,
         "video.cover": videoCover,
         "video.thumbnail": videoThumbnail,
       };
     });
 
+    const seen = new Set<string>();
+    const items = mapped.filter((it: any) => {
+      const key = (it.postPage ?? it.id ?? it["video.url"] ?? "").toString().trim() || `fallback-${seen.size}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
     return res.json({ count: items.length, items });
   } catch (e: any) {
     return res.status(500).json({ error: e?.message || "Apify fetch failed" });
+  }
+}
+
+/** TikTok 스크래퍼 카드 정보로 비슷한 포맷의 영상 제작용 프롬프트 생성 (OpenAI) */
+export async function postGenerateVideoPrompt(req: any, res: any) {
+  if (!ENV.OPENAI_API_KEY) {
+    return res.status(500).json({ error: "서버에 OPENAI_API_KEY가 설정되지 않았습니다." });
+  }
+
+  const body = req?.body ?? {};
+  const title = typeof body.title === "string" ? body.title.trim() : "";
+  const channelUsername = typeof body.channelUsername === "string" ? body.channelUsername.trim() : "";
+  const views = typeof body.views === "number" ? body.views : null;
+  const likes = typeof body.likes === "number" ? body.likes : null;
+  const comments = typeof body.comments === "number" ? body.comments : null;
+  const shares = typeof body.shares === "number" ? body.shares : null;
+  const bookmarks = typeof body.bookmarks === "number" ? body.bookmarks : null;
+  const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "kling";
+  const model = typeof body.model === "string" ? body.model.trim() : "";
+  const size = typeof body.size === "string" ? body.size.trim() : "9:16";
+  const seconds = typeof body.seconds === "string" || typeof body.seconds === "number" ? String(body.seconds) : "5";
+  const hasImageFile = body.hasImageFile === true || body.hasImageFile === "true";
+
+  const summary = [
+    title && `제목/설명: ${title}`,
+    channelUsername && `채널: @${channelUsername}`,
+    views != null && `조회수: ${views}`,
+    likes != null && `좋아요: ${likes}`,
+    comments != null && `댓글: ${comments}`,
+    shares != null && `공유: ${shares}`,
+    bookmarks != null && `저장: ${bookmarks}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  if (!summary.trim()) {
+    return res.status(400).json({ error: "영상 정보(title, 채널 등)가 없습니다." });
+  }
+
+  const openai = new OpenAI({ apiKey: ENV.OPENAI_API_KEY });
+
+  const referenceBlock = hasImageFile
+    ? VIDEO_REFERENCE_IMAGE_INSTRUCTIONS
+    : VIDEO_REFERENCE_VIDEO_ONLY;
+
+  const optionsLine = [
+    `Provider: ${provider}`,
+    model && `Model: ${model}`,
+    `Duration: ${seconds} seconds`,
+    `Size/ratio: ${size}`,
+  ]
+    .filter(Boolean)
+    .join(". ");
+
+  const userPrompt = `${referenceBlock}
+
+${VIDEO_FORMAT_RULES}
+
+${VIDEO_STYLE_VIRAL}
+
+Reference TikTok video (참고 영상 메타데이터 — 이 영상의 느낌·포맷을 따를 것):
+${summary}
+
+Generation options: ${optionsLine}
+${hasImageFile ? "\nAn image file will be provided separately for image-to-video; the prompt should describe how to present that product in the style of the reference video." : ""}
+
+Generate one concrete video prompt in English only. The prompt must be in English, and any text/speech/captions in the generated video must be in English. Output only the prompt text, no labels or explanation.`;
+
+  try {
+    const completion = await openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages: [
+        { role: "system", content: VIDEO_PROMPT_SYSTEM },
+        { role: "user", content: userPrompt },
+      ],
+      max_tokens: 600,
+      temperature: 0.6,
+    });
+
+    const content = completion.choices?.[0]?.message?.content?.trim() ?? "";
+    if (!content) {
+      return res.status(502).json({ error: "OpenAI가 빈 응답을 반환했습니다." });
+    }
+
+    return res.json({ prompt: content });
+  } catch (e: any) {
+    const msg = e?.message || "OpenAI 요청 실패";
+    const isQuota = typeof e?.status === "number" && e.status === 429;
+    const isQuotaMsg = /quota|429|exceeded|billing/i.test(String(msg));
+    const userMsg = isQuota || isQuotaMsg
+      ? "OpenAI 사용 한도를 초과했습니다. 결제 및 플랜을 확인한 뒤 잠시 후 다시 시도해 주세요."
+      : msg;
+    return res.status(isQuota || isQuotaMsg ? 429 : 500).json({
+      error: userMsg,
+      quotaExceeded: isQuota || isQuotaMsg,
+    });
+  }
+}
+
+function getSorisoriConfig() {
+  const base = (ENV.SORISORI_API_BASE || "https://api2.sorisori.ai").replace(/\/+$/, "");
+  const apiKey = ENV.SORISORI_API_KEY || "";
+  return { base, apiKey };
+}
+
+async function parseUpstreamJsonSafe(upstream: Response): Promise<any> {
+  const text = await upstream.text().catch(() => "");
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: text };
+  }
+}
+
+function toNonEmptyString(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return s || null;
+}
+
+export async function postVideoGeneration(req: any, res: any) {
+  const { base, apiKey } = getSorisoriConfig();
+  if (!apiKey) {
+    return res.status(500).json({ error: "서버에 SORISORI_API_KEY가 설정되지 않았습니다." });
+  }
+
+  const body = req?.body ?? {};
+  const prompt = toNonEmptyString(body.prompt);
+  if (!prompt) {
+    return res.status(400).json({ error: "prompt는 필수입니다." });
+  }
+
+  const form = new FormData();
+  form.append("prompt", prompt);
+  form.append("provider", toNonEmptyString(body.provider) ?? "kling");
+  form.append("model", toNonEmptyString(body.model) ?? "kling-v3");
+  form.append("size", toNonEmptyString(body.size) ?? "9:16");
+  form.append("seconds", toNonEmptyString(body.seconds) ?? "5");
+  form.append("numVideos", String(body.numVideos ?? 1));
+
+  const label = toNonEmptyString(body.label);
+  if (label) form.append("label", label);
+  const negativePrompt = toNonEmptyString(body.negativePrompt);
+  if (negativePrompt) form.append("negativePrompt", negativePrompt);
+  const inputImageUrl = toNonEmptyString(body.inputImageUrl);
+  if (inputImageUrl) form.append("inputImageUrl", inputImageUrl);
+
+  const imageFileBase64 = typeof body.imageFileBase64 === "string" ? body.imageFileBase64.trim() : "";
+  const imageFileMimeType = typeof body.imageFileMimeType === "string" ? body.imageFileMimeType.trim().toLowerCase() : "";
+  if (imageFileBase64) {
+    try {
+      const buf = Buffer.from(imageFileBase64, "base64");
+      if (buf.length > 0) {
+        const mime = imageFileMimeType || "image/jpeg";
+        const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
+        form.append("imageFile", new Blob([buf], { type: mime }), `image.${ext}`);
+      }
+    } catch (_) {
+      // ignore invalid base64
+    }
+  }
+
+  try {
+    const upstream = await fetch(`${base}/api/v1/video/generations`, {
+      method: "POST",
+      headers: {
+        "X-API-KEY": apiKey,
+        accept: "*/*",
+      },
+      body: form,
+    });
+
+    const payload = await parseUpstreamJsonSafe(upstream);
+    if (!upstream.ok) {
+      const msg = payload?.error || payload?.message || `sorisori 요청 실패 (${upstream.status})`;
+      return res.status(upstream.status).json({ error: msg, detail: payload ?? null });
+    }
+
+    return res.status(upstream.status).json(payload);
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message || "영상 생성 요청 실패" });
+  }
+}
+
+export async function getVideoGenerationById(req: any, res: any) {
+  const { base, apiKey } = getSorisoriConfig();
+  if (!apiKey) {
+    return res.status(500).json({ error: "서버에 SORISORI_API_KEY가 설정되지 않았습니다." });
+  }
+
+  const id = toNonEmptyString(req?.params?.videoGenerationId);
+  if (!id) {
+    return res.status(400).json({ error: "videoGenerationId가 필요합니다." });
+  }
+
+  try {
+    const upstream = await fetch(`${base}/api/v1/video/generations/${encodeURIComponent(id)}`, {
+      method: "GET",
+      headers: {
+        "X-API-KEY": apiKey,
+        accept: "*/*",
+      },
+    });
+
+    const payload = await parseUpstreamJsonSafe(upstream);
+    if (!upstream.ok) {
+      const msg = payload?.error || payload?.message || `상태 조회 실패 (${upstream.status})`;
+      return res.status(upstream.status).json({ error: msg, detail: payload ?? null });
+    }
+
+    return res.status(upstream.status).json(payload);
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message || "영상 상태 조회 실패" });
+  }
+}
+
+export async function getVideoGenerationContent(req: any, res: any) {
+  const { base, apiKey } = getSorisoriConfig();
+  if (!apiKey) {
+    return res.status(500).json({ error: "서버에 SORISORI_API_KEY가 설정되지 않았습니다." });
+  }
+
+  const id = toNonEmptyString(req?.params?.videoGenerationId);
+  if (!id) {
+    return res.status(400).json({ error: "videoGenerationId가 필요합니다." });
+  }
+
+  try {
+    const upstream = await fetch(`${base}/api/v1/video/generations/${encodeURIComponent(id)}/content`, {
+      method: "GET",
+      headers: {
+        "X-API-KEY": apiKey,
+        accept: "video/mp4,*/*",
+      },
+    });
+
+    if (!upstream.ok) {
+      const payload = await parseUpstreamJsonSafe(upstream);
+      const msg = payload?.error || payload?.message || `영상 다운로드 실패 (${upstream.status})`;
+      return res.status(upstream.status).json({ error: msg, detail: payload ?? null });
+    }
+
+    const ab = await upstream.arrayBuffer();
+    const buf = Buffer.from(ab);
+    res.setHeader("Content-Type", upstream.headers.get("content-type") || "video/mp4");
+    res.setHeader("Content-Disposition", `attachment; filename="${id}.mp4"`);
+    return res.status(200).end(buf);
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message || "영상 다운로드 실패" });
   }
 }
 
