@@ -10,6 +10,7 @@ import {
   postTiktokScraper,
   postTiktokTrending,
   postGenerateVideoPrompt,
+  postGenerateCompositeImage,
 } from "../controllers/ads.controller";
 
 const router = Router();
@@ -17,6 +18,7 @@ router.get("/top", getTopAds);
 router.get("/image-proxy", getImageProxy);
 router.post("/tiktok", postTiktokTrending);
 router.post("/tiktok-scraper", postTiktokScraper);
+router.post("/generate-composite-image", postGenerateCompositeImage);
 router.post("/generate-video-prompt", postGenerateVideoPrompt);
 router.post("/video-generations", postVideoGeneration);
 router.get("/video-generations/:videoGenerationId", getVideoGenerationById);

@@ -71,11 +71,12 @@ export function pickTrendingTopN(items: any[], topN: number) {
     const snap = it?.snapshot ?? {};
     const branded = snap?.branded_content ?? null;
 
-    const ugcBoost =
+    // 협찬(branded content)인 경우 감점 적용
+    const brandedPenalty =
       branded?.page_name &&
       snap?.page_name &&
       branded.page_name !== snap.page_name
-        ? 0.15
+        ? -0.15
         : 0;
 
     const score =
@@ -83,7 +84,7 @@ export function pickTrendingTopN(items: any[], topN: number) {
       0.25 * recency +
       0.12 * scale +
       0.08 * brand +
-      ugcBoost;
+      brandedPenalty;
 
     return { it, score };
   });

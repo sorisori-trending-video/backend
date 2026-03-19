@@ -19,6 +19,8 @@ export const ENV = {
   IG_USER_ID: cleanEnvString(process.env.IG_USER_ID),
   CACHE_TTL_SECONDS: Number(process.env.CACHE_TTL_SECONDS || 300),
   OPENAI_API_KEY: cleanEnvString(process.env.OPENAI_API_KEY),
+  /** Google GenAI (Gemini) - 영상 프롬프트 생성용 (원본 영상 + 합성 썸네일 → 프롬프트) */
+  GOOGLE_GENAI_API_KEY: cleanEnvString(process.env.GOOGLE_GENAI_API_KEY),
   SORISORI_API_BASE: cleanEnvString(process.env.SORISORI_API_BASE || "https://api2.sorisori.ai"),
   SORISORI_API_KEY: cleanEnvString(process.env.SORISORI_API_KEY),
 };

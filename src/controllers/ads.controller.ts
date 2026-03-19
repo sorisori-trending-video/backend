@@ -1,12 +1,4 @@
 import { ENV } from "../config/env";
-import {
-  VIDEO_FORMAT_RULES,
-  VIDEO_PROMPT_SYSTEM,
-  VIDEO_REFERENCE_IMAGE_INSTRUCTIONS,
-  VIDEO_REFERENCE_VIDEO_ONLY,
-  VIDEO_STYLE_VIRAL,
-} from "../constants/videoPrompt";
-import OpenAI from "openai";
 import sharp from "sharp";
 import decodeHeic from "heic-decode";
 import {
@@ -22,6 +14,8 @@ import { normalizeAndRank, normalizeInOrder } from "../services/rank.service";
 import { validateAdLibraryUrl } from "../utils/validateUrl";
 import { sanitizeUrl } from "../utils/sanitizeUrl";
 import { pickTrendingTopN } from "../services/trending.service";
+import { compositeThumbnailWithProduct } from "../services/imageComposite.service";
+import { generateVideoPromptFromGemini } from "../services/videoPromptGemini.service";
 
 // 캐시 비활성화:
 // - 기존에는 MemoryCache(인메모리)로 URL 단위 응답을 캐시했음
@@ -285,7 +279,7 @@ export async function postTiktokScraper(req: any, res: any) {
       dateRange,
       location,
       sortType,
-      maxItems: 60,
+      maxItems: 100,
     });
 
     const mapped = (rawItems ?? []).map((it: any) => {
@@ -330,99 +324,132 @@ export async function postTiktokScraper(req: any, res: any) {
   }
 }
 
-/** TikTok 스크래퍼 카드 정보로 비슷한 포맷의 영상 제작용 프롬프트 생성 (OpenAI) */
+/** 썸네일 + 제품 이미지 합성만 수행 (Sorisori Image Generations). 단계별 플로우에서 1단계로 호출. */
+export async function postGenerateCompositeImage(req: any, res: any) {
+  if (!ENV.SORISORI_API_KEY) {
+    return res.status(500).json({ error: "서버에 SORISORI_API_KEY가 설정되지 않았습니다." });
+  }
+  const body = req?.body ?? {};
+  const thumbnailImageUrl = typeof body.thumbnailImageUrl === "string" ? body.thumbnailImageUrl.trim() : "";
+  const rawProductImages = Array.isArray(body.productImages) ? body.productImages : [];
+  const fallbackSingleImage =
+    typeof body.productImageBase64 === "string" && body.productImageBase64.trim()
+      ? [
+          {
+            base64: body.productImageBase64.trim(),
+            mimeType: typeof body.productImageMimeType === "string" ? body.productImageMimeType.trim() : "image/jpeg",
+            fileName: "product-1",
+          },
+        ]
+      : [];
+  const productImages = (rawProductImages.length ? rawProductImages : fallbackSingleImage)
+    .map((item: any, index: number) => ({
+      base64: typeof item?.base64 === "string" ? item.base64.trim() : "",
+      mimeType: typeof item?.mimeType === "string" ? item.mimeType.trim() : "image/jpeg",
+      fileName: typeof item?.fileName === "string" && item.fileName.trim() ? item.fileName.trim() : `product-${index + 1}`,
+    }))
+    .filter((item: { base64: string; mimeType: string; fileName: string }) => item.base64);
+  const aspectRatio = typeof body.aspectRatio === "string" ? body.aspectRatio.trim() : "9:16";
+
+  if (!thumbnailImageUrl) {
+    return res.status(400).json({ error: "thumbnailImageUrl이 필요합니다." });
+  }
+  if (productImages.length === 0) {
+    return res.status(400).json({ error: "제품 이미지(productImages)가 필요합니다." });
+  }
+
+  let compositeFailureReason: string | undefined;
+  const composite = await compositeThumbnailWithProduct({
+    thumbnailImageUrl,
+    productImages,
+    apiKey: ENV.SORISORI_API_KEY,
+    baseUrl: ENV.SORISORI_API_BASE,
+    aspectRatio: aspectRatio || "9:16",
+  });
+
+  if (!composite) {
+    return res.status(502).json({
+      error: "이미지 합성에 실패했습니다.",
+      compositeSucceeded: false,
+      compositeFailureReason: "SORISORI_API_KEY 또는 썸네일/제품 이미지를 확인해 주세요.",
+    });
+  }
+
+  if (!composite.isComposite) {
+    compositeFailureReason = "Sorisori 이미지 합성이 실패해 썸네일만 반환했습니다.";
+  }
+
+  const payload: {
+    compositeImageBase64: string;
+    compositeImageMimeType: string;
+    compositeSucceeded: boolean;
+    compositeFailureReason?: string;
+  } = {
+    compositeImageBase64: composite.compositeBase64,
+    compositeImageMimeType: composite.mimeType,
+    compositeSucceeded: composite.isComposite,
+  };
+  if (compositeFailureReason) payload.compositeFailureReason = compositeFailureReason;
+  return res.json(payload);
+}
+
+/** TikTok 스크래퍼 카드 정보로 비슷한 포맷의 영상 제작용 프롬프트만 생성 (Gemini). 원본 영상 + 합성 썸네일을 Gemini에 보내 구도·조명·리뷰형·자막 언어 반영. */
 export async function postGenerateVideoPrompt(req: any, res: any) {
-  if (!ENV.OPENAI_API_KEY) {
-    return res.status(500).json({ error: "서버에 OPENAI_API_KEY가 설정되지 않았습니다." });
+  if (!ENV.GOOGLE_GENAI_API_KEY) {
+    return res.status(500).json({ error: "서버에 GOOGLE_GENAI_API_KEY가 설정되지 않았습니다." });
   }
 
   const body = req?.body ?? {};
-  const title = typeof body.title === "string" ? body.title.trim() : "";
-  const channelUsername = typeof body.channelUsername === "string" ? body.channelUsername.trim() : "";
-  const views = typeof body.views === "number" ? body.views : null;
-  const likes = typeof body.likes === "number" ? body.likes : null;
-  const comments = typeof body.comments === "number" ? body.comments : null;
-  const shares = typeof body.shares === "number" ? body.shares : null;
-  const bookmarks = typeof body.bookmarks === "number" ? body.bookmarks : null;
-  const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "kling";
-  const model = typeof body.model === "string" ? body.model.trim() : "";
-  const size = typeof body.size === "string" ? body.size.trim() : "9:16";
-  const seconds = typeof body.seconds === "string" || typeof body.seconds === "number" ? String(body.seconds) : "5";
-  const hasImageFile = body.hasImageFile === true || body.hasImageFile === "true";
+  const thumbnailImageUrl = typeof body.thumbnailImageUrl === "string" ? body.thumbnailImageUrl.trim() : "";
+  let videoUrl: string | null = null;
+  if (typeof body.videoUrl === "string" && body.videoUrl.trim()) {
+    videoUrl = body.videoUrl.trim();
+  } else if (body.videoUrl && typeof body.videoUrl === "object") {
+    videoUrl = pickBestVideoUrl(body.videoUrl);
+  }
+  let compositeImageBase64 = typeof body.compositeImageBase64 === "string" ? body.compositeImageBase64.trim() : "";
+  let compositeImageMimeType = typeof body.compositeImageMimeType === "string" ? body.compositeImageMimeType.trim() : "image/png";
+  const seconds =
+    typeof body.seconds === "number" ? body.seconds : typeof body.seconds === "string" ? parseInt(body.seconds, 10) : 5;
+  const videoSeconds = Number.isFinite(seconds) && seconds >= 3 ? seconds : 5;
+  const productDescription = typeof body.productDescription === "string" ? body.productDescription.trim() : "";
 
-  const summary = [
-    title && `제목/설명: ${title}`,
-    channelUsername && `채널: @${channelUsername}`,
-    views != null && `조회수: ${views}`,
-    likes != null && `좋아요: ${likes}`,
-    comments != null && `댓글: ${comments}`,
-    shares != null && `공유: ${shares}`,
-    bookmarks != null && `저장: ${bookmarks}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  if (!summary.trim()) {
-    return res.status(400).json({ error: "영상 정보(title, 채널 등)가 없습니다." });
+  if (!compositeImageBase64 && thumbnailImageUrl) {
+    try {
+      const res = await fetch(thumbnailImageUrl, {
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; ad-ranker/1.0)", Accept: "image/*" },
+        redirect: "follow",
+      });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        compositeImageBase64 = buf.toString("base64");
+        const ct = res.headers.get("content-type") || "";
+        compositeImageMimeType = ct.includes("png") ? "image/png" : ct.includes("webp") ? "image/webp" : "image/jpeg";
+      }
+    } catch {
+      // ignore
+    }
   }
 
-  const openai = new OpenAI({ apiKey: ENV.OPENAI_API_KEY });
-
-  const referenceBlock = hasImageFile
-    ? VIDEO_REFERENCE_IMAGE_INSTRUCTIONS
-    : VIDEO_REFERENCE_VIDEO_ONLY;
-
-  const optionsLine = [
-    `Provider: ${provider}`,
-    model && `Model: ${model}`,
-    `Duration: ${seconds} seconds`,
-    `Size/ratio: ${size}`,
-  ]
-    .filter(Boolean)
-    .join(". ");
-
-  const userPrompt = `${referenceBlock}
-
-${VIDEO_FORMAT_RULES}
-
-${VIDEO_STYLE_VIRAL}
-
-Reference TikTok video (참고 영상 메타데이터 — 이 영상의 느낌·포맷을 따를 것):
-${summary}
-
-Generation options: ${optionsLine}
-${hasImageFile ? "\nAn image file will be provided separately for image-to-video; the prompt should describe how to present that product in the style of the reference video." : ""}
-
-Generate one concrete video prompt in English only. The prompt must be in English, and any text/speech/captions in the generated video must be in English. Output only the prompt text, no labels or explanation.`;
+  if (!compositeImageBase64) {
+    return res.status(400).json({
+      error: "합성 썸네일 이미지(compositeImageBase64) 또는 썸네일 URL(thumbnailImageUrl)이 필요합니다. 1단계에서 이미지 생성 후 프롬프트를 생성해 주세요.",
+    });
+  }
 
   try {
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        { role: "system", content: VIDEO_PROMPT_SYSTEM },
-        { role: "user", content: userPrompt },
-      ],
-      max_tokens: 600,
-      temperature: 0.6,
+    const prompt = await generateVideoPromptFromGemini({
+      videoUrl: videoUrl || undefined,
+      compositeImageBase64,
+      compositeImageMimeType,
+      seconds: videoSeconds,
+      productDescription: productDescription || undefined,
+      apiKey: ENV.GOOGLE_GENAI_API_KEY,
     });
-
-    const content = completion.choices?.[0]?.message?.content?.trim() ?? "";
-    if (!content) {
-      return res.status(502).json({ error: "OpenAI가 빈 응답을 반환했습니다." });
-    }
-
-    return res.json({ prompt: content });
+    return res.json({ prompt });
   } catch (e: any) {
-    const msg = e?.message || "OpenAI 요청 실패";
-    const isQuota = typeof e?.status === "number" && e.status === 429;
-    const isQuotaMsg = /quota|429|exceeded|billing/i.test(String(msg));
-    const userMsg = isQuota || isQuotaMsg
-      ? "OpenAI 사용 한도를 초과했습니다. 결제 및 플랜을 확인한 뒤 잠시 후 다시 시도해 주세요."
-      : msg;
-    return res.status(isQuota || isQuotaMsg ? 429 : 500).json({
-      error: userMsg,
-      quotaExceeded: isQuota || isQuotaMsg,
-    });
+    const msg = e?.message || "Gemini 요청 실패";
+    return res.status(502).json({ error: msg });
   }
 }
 
@@ -448,6 +475,24 @@ function toNonEmptyString(v: unknown): string | null {
   return s || null;
 }
 
+const MAX_VIDEO_PROMPT_LENGTH = 2500;
+
+function normalizeVideoPrompt(raw: string): string {
+  const compact = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (compact.length <= MAX_VIDEO_PROMPT_LENGTH) return compact;
+
+  const sliced = compact.slice(0, MAX_VIDEO_PROMPT_LENGTH);
+  const cutCandidates = [sliced.lastIndexOf("\n"), sliced.lastIndexOf(". "), sliced.lastIndexOf("! "), sliced.lastIndexOf("? ")];
+  const cutIndex = Math.max(...cutCandidates);
+  const safe = cutIndex >= 1800 ? sliced.slice(0, cutIndex + 1).trim() : sliced.trim();
+  return safe.slice(0, MAX_VIDEO_PROMPT_LENGTH).trim();
+}
+
 export async function postVideoGeneration(req: any, res: any) {
   const { base, apiKey } = getSorisoriConfig();
   if (!apiKey) {
@@ -455,7 +500,8 @@ export async function postVideoGeneration(req: any, res: any) {
   }
 
   const body = req?.body ?? {};
-  const prompt = toNonEmptyString(body.prompt);
+  const rawPrompt = toNonEmptyString(body.prompt);
+  const prompt = rawPrompt ? normalizeVideoPrompt(rawPrompt) : null;
   if (!prompt) {
     return res.status(400).json({ error: "prompt는 필수입니다." });
   }

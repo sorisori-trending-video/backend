@@ -20,6 +20,12 @@ export const VIDEO_REFERENCE_IMAGE_INSTRUCTIONS = `Reference image (제공될 �
 export const VIDEO_REFERENCE_VIDEO_ONLY = `- 참고 영상의 톤, 훅, 편집 리듬, 구도 스타일을 최대한 그대로 따를 것.
 - 세로형 숏폼에 맞춰 소리 없이도 전달되도록 구체적으로 서술할 것.`;
 
+/** 스토리보드/썸네일 이미지가 있을 때: 실제 화면을 보고 프롬프트 작성하라는 지시 */
+export const VIDEO_REFERENCE_WITH_VISUAL = `You are looking at reference video frame(s) (thumbnail or storyboard keyframes).
+- Describe exactly what you see: composition, subject position, lighting, colors, camera angle, mood.
+- Write a video prompt that will produce a short-form video matching this visual style, pacing and format.
+- Keep the same framing and feel. Be specific and visual.`;
+
 /** 공통 포맷/제약 (Kling-v3 등) */
 export const VIDEO_FORMAT_RULES = `Format (공통):
 - 세로 숏폼 소셜 미디어용 (9:16 등).
