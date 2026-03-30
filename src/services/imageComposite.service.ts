@@ -3,6 +3,8 @@
  * 첫 번째 이미지 = 원본 썸네일, 그 이후 이미지들 = 제품 참고 이미지들.
  */
 
+import { inferLanguageFromProductDescription } from "../utils/productDescriptionLanguage";
+
 export type CompositeResult = { compositeBase64: string; mimeType: string; isComposite: boolean } | null;
 
 /**
@@ -17,16 +19,26 @@ export async function compositeThumbnailWithProduct(params: {
     mimeType?: string;
     fileName?: string;
   }>;
+  /** 브랜드 로고 이미지 (선택, 1장). 원본 썸네일의 기존 로고를 제거/교체하는 레퍼런스 */
+  brandLogoImage?: {
+    base64: string;
+    mimeType?: string | null;
+    fileName?: string | null;
+  } | null;
   apiKey?: string;
   baseUrl?: string;
   aspectRatio?: string;
+  /** 제품명·간단 설명. 한국어 → 합성 인물 동양인 힌트, 영어 → 서양인 힌트 (비우면 썸네일 기준 유지) */
+  productDescription?: string | null;
 }): Promise<CompositeResult> {
   const {
     thumbnailImageUrl,
     productImages,
+    brandLogoImage,
     apiKey,
     baseUrl,
     aspectRatio = "9:16",
+    productDescription,
   } = params;
 
   const normalizedAspectRatio =
@@ -71,8 +83,80 @@ export async function compositeThumbnailWithProduct(params: {
     return null;
   }
 
-  const promptText =
-    "Use the first image as the base thumbnail. Replace the product shown in the first image with the product from the additional reference images. Preserve the original composition, scene, framing, lighting, and camera angle from the first image, and use the additional images as product references for appearance, color, material, label, and details.";
+  const validBrandLogoImage =
+    brandLogoImage && typeof brandLogoImage.base64 === "string" && brandLogoImage.base64.trim()
+      ? {
+          base64: brandLogoImage.base64.trim(),
+          mimeType: brandLogoImage.mimeType ?? undefined,
+          fileName: brandLogoImage.fileName ?? undefined,
+        }
+      : undefined;
+
+  const descLang = inferLanguageFromProductDescription(productDescription);
+  const presenterEthnicityLines =
+    descLang === "ko"
+      ? [
+          "PRESENTER ETHNICITY (user product description is in Korean): The regenerated person must clearly read as East Asian — natural East Asian facial structure, features, and skin tone typical of Korean / East Asian beauty and advertising. Do not output a Western- or Caucasian-presenting model.",
+        ]
+      : descLang === "en"
+        ? [
+            "PRESENTER ETHNICITY (user product description is in English): The regenerated person must clearly read as Western — European, North American, or other typically Western-market facial features and skin tone. Do not default to East Asian appearance.",
+          ]
+        : [
+            "PRESENTER ETHNICITY (no language hint from user): Keep a similar broad age and gender presentation as the base scene. The face must still be a new individual; approximate the base image's apparent ethnicity at a coarse level if appropriate.",
+          ];
+
+  // Nano Banana 2는 "이미지 편집 + 참조"에 맞춰 역할을 나눠 쓰는 편이 안정적입니다.
+  // 주의: "같은 표정/각도 유지"를 얼굴 픽셀 보존으로 해석하면 정체성이 고정되기 쉬워,
+  // 포즈·구도는 유지하되 얼굴은 "완전 재생성"으로만 서술합니다.
+  const hasBrandLogo = Boolean(validBrandLogoImage);
+  const productDescriptionBlock = productDescription?.trim()
+    ? `\n\nUSER PRODUCT DESCRIPTION (use for subject understanding only):\n${productDescription.trim()}`
+    : "";
+
+  const promptText = [
+    "Image editing with multiple references (Sorisori / Nano Banana 2).",
+    "",
+    "INPUT ROLES:",
+    "- The FIRST uploaded image is the BASE SCENE to edit. Keep its layout, background, lighting direction, camera angle, crop, and overall composition.",
+    "- The uploaded product reference images (all images except FIRST and the optional brand logo image) are PRODUCT OBJECT REFERENCES ONLY. Use them for product shape, color, material, label, packaging, and branding. Do NOT copy any face, skin, or hair from those product images into the person.",
+    ...(hasBrandLogo
+      ? [
+          "- The LAST uploaded image is a BRAND LOGO REFERENCE ONLY. Use it ONLY to reproduce the exact brand wordmark/graphic. Do NOT invent new logos or add extra text beyond the logo reference.",
+        ]
+      : []),
+    ...(productDescriptionBlock ? [productDescriptionBlock.trim()] : []),
+    "",
+    "TASK 1 — REPLACE PRODUCT:",
+    "Replace only the product held or shown in the base scene with the product from the object reference images. Match the product accurately to the references.",
+    "",
+    ...(hasBrandLogo
+      ? [
+          "TASK 2 — REPLACE BRAND LOGO:",
+          "Remove any existing brand logos / wordmarks / watermarks that are visible on the product area in the base scene.",
+          "Then place the uploaded brand logo (LAST image) to replace the old one.",
+          "Match the uploaded brand logo exactly in shape, typography, colors, and aspect ratio.",
+          "Keep the logo positioned and scaled to visually match the original logo location on the product.",
+          "Do not invent additional logos or extra brand text that is not present in the uploaded brand logo reference.",
+        ]
+      : [
+          "TASK 2 — DO NOT MODIFY LOGOS (no brand logo reference provided):",
+          "Keep all existing logos/wordmarks/watermarks in the base scene unchanged.",
+        ]),
+    "",
+    "TASK 3 — REPLACE FACE (only if a person is visible in the base image):",
+    ...presenterEthnicityLines,
+    "Redraw the entire face region from scratch as a NEW fictional person.",
+    "The new person must not be recognizable as the same individual as in the base image (different bone structure, eyes, nose, mouth, brows, cheeks, jaw, hairline, and hairstyle).",
+    "The facial identity must be clearly different from the base image while following the presenter ethnicity rule above.",
+    "Keep the head pose (yaw/tilt) and general mood (e.g. still smiling vs neutral) similar to the base image, but all facial features must be newly generated, not copied or matched to the base face.",
+    "Do not perform identity-preserving retouching on the face. No face clone, no 'same model' result.",
+    "",
+    "TASK 4 — DO NOT CHANGE:",
+    "Hands (unless needed to hold the new product naturally), body pose, clothing, background, props (except the product), lighting style, and aspect ratio of the scene — except the face, product, and (when provided) brand logo as specified above.",
+    "",
+    "OUTPUT: One photorealistic edited image that looks like the same shoot and set, with the new product, the brand logo replaced (when provided), and a clearly different person's face.",
+  ].filter(Boolean).join("\n");
 
   try {
     const thumbnailBuf = Buffer.from(thumbnailBase64, "base64");
@@ -91,6 +175,14 @@ export async function compositeThumbnailWithProduct(params: {
       const fileName = productImage.fileName?.trim() || `product-${idx + 1}.${productExt}`;
       form.append("imageFiles", new Blob([productBuf], { type: mimeType }), fileName);
     });
+
+    if (validBrandLogoImage?.base64) {
+      const logoMimeType = validBrandLogoImage.mimeType?.trim() || "image/png";
+      const logoBuf = Buffer.from(validBrandLogoImage.base64, "base64");
+      const logoExt = logoMimeType.includes("png") ? "png" : logoMimeType.includes("webp") ? "webp" : "jpg";
+      const fileName = validBrandLogoImage.fileName?.trim() || `brand-logo.${logoExt}`;
+      form.append("imageFiles", new Blob([logoBuf], { type: logoMimeType }), fileName);
+    }
 
     const upstream = await fetch(`${apiBase}/api/v1/image/generations`, {
       method: "POST",

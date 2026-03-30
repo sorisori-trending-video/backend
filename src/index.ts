@@ -7,7 +7,7 @@ import { ENV } from "./config/env";
 const app = express();
 
 app.use(cors());
-app.use(express.json({ limit: "12mb" })); // 이미지 base64 업로드용 (sorisori image-to-video 최대 10MB)
+app.use(express.json({ limit: "25mb" })); // 이미지 base64 다중(elementImageFiles 등) 대응
 
 app.get("/health", (_, res) => res.json({ ok: true }));
 app.get("/api/health", (_, res) => res.json({ ok: true })); // CloudFront api/* 테스트용

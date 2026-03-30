@@ -4,6 +4,7 @@ import {
   getVideoGenerationContent,
   getImageProxy,
   getTopAds,
+  postInstagramReelsScraper,
   getTiktokCreativeCenterTopAdsDashboard,
   getTiktokCreativeCenterTrendingVideos,
   postVideoGeneration,
@@ -18,6 +19,7 @@ router.get("/top", getTopAds);
 router.get("/image-proxy", getImageProxy);
 router.post("/tiktok", postTiktokTrending);
 router.post("/tiktok-scraper", postTiktokScraper);
+router.post("/instagram-reels-scraper", postInstagramReelsScraper);
 router.post("/generate-composite-image", postGenerateCompositeImage);
 router.post("/generate-video-prompt", postGenerateVideoPrompt);
 router.post("/video-generations", postVideoGeneration);

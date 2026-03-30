@@ -84,6 +84,29 @@ export async function runApidojoTiktokScraper(params: {
   return items as any[];
 }
 
+export async function runApidojoInstagramHashtagScraper(params: {
+  apifyToken: string;
+  startUrls: string[];
+  maxItems?: number;
+}) {
+  const { apifyToken, startUrls, maxItems = 100 } = params;
+  const client = new ApifyClient({ token: apifyToken });
+
+  const input: Record<string, unknown> = {
+    customMapFunction: "(object) => { return {...object} }",
+    getPosts: false,
+    getReels: true,
+    maxItems,
+    startUrls,
+  };
+
+  // Actor ID: apidojo/instagram-hashtag-scraper
+  const run = await client.actor("apidojo/instagram-hashtag-scraper").call(input);
+  const fetchLimit = Math.min(250, Math.max(1, maxItems) + 50);
+  const { items } = await client.dataset(run.defaultDatasetId).listItems({ limit: fetchLimit });
+  return items as any[];
+}
+
 export type TiktokCreativeCenterTrendingVideo = {
   item_url?: string;
   title?: string;

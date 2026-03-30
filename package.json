@@ -22,6 +22,7 @@
     "heic-decode": "^2.1.0",
     "multer": "^2.0.2",
     "openai": "^6.25.0",
+    "playwright": "^1.58.2",
     "sharp": "^0.34.3"
   },
   "devDependencies": {

@@ -2,6 +2,7 @@ import { ENV } from "../config/env";
 import sharp from "sharp";
 import decodeHeic from "heic-decode";
 import {
+  runApidojoInstagramHashtagScraper,
   runApidojoTiktokScraper,
   runBestTiktokScraper,
   runFacebookAdsLibraryScraper,
@@ -16,6 +17,11 @@ import { sanitizeUrl } from "../utils/sanitizeUrl";
 import { pickTrendingTopN } from "../services/trending.service";
 import { compositeThumbnailWithProduct } from "../services/imageComposite.service";
 import { generateVideoPromptFromGemini } from "../services/videoPromptGemini.service";
+import {
+  clampVideoPromptToSorisoriLimit,
+  GEMINI_VIDEO_PROMPT_RETURN_MAX_CHARS,
+  SORISORI_VIDEO_PROMPT_MAX_CHARS,
+} from "../utils/videoPromptClamp";
 
 // 캐시 비활성화:
 // - 기존에는 MemoryCache(인메모리)로 URL 단위 응답을 캐시했음
@@ -154,12 +160,37 @@ function normalizeTiktokSearchStartUrls(raw: unknown): string[] {
   return out;
 }
 
+function normalizeInstagramHashtagStartUrls(raw: unknown): string[] {
+  const list = Array.isArray(raw) ? raw : [];
+  const out: string[] = [];
+  for (const x of list) {
+    if (typeof x !== "string") continue;
+    const s = x.trim();
+    if (!s) continue;
+
+    if (/^https?:\/\//i.test(s)) {
+      out.push(s);
+      continue;
+    }
+
+    const normalizedTag = s
+      .replace(/^#/, "")
+      .replace(/^\/+/, "")
+      .replace(/^explore\/tags\//i, "")
+      .replace(/\/+$/, "")
+      .trim();
+
+    if (!normalizedTag) continue;
+    out.push(`https://www.instagram.com/explore/tags/${encodeURIComponent(normalizedTag)}/`);
+  }
+  return out;
+}
+
 export async function postTiktokTrending(req: any, res: any) {
   if (!ENV.APIFY_TOKEN) {
     return res.status(500).json({ error: "서버에 APIFY_TOKEN이 설정되지 않았습니다." });
   }
 
-  const MAX_ITEMS = 10;
   const body = req?.body ?? {};
 
   const getTranscripts = asBool(body.getTranscripts, true);
@@ -324,6 +355,53 @@ export async function postTiktokScraper(req: any, res: any) {
   }
 }
 
+export async function postInstagramReelsScraper(req: any, res: any) {
+  if (!ENV.APIFY_TOKEN) {
+    return res.status(500).json({ error: "서버에 APIFY_TOKEN이 설정되지 않았습니다." });
+  }
+
+  const body = req?.body ?? {};
+  const startUrls = normalizeInstagramHashtagStartUrls(body.startUrls);
+  if (!startUrls.length) {
+    return res.status(400).json({ error: "startUrls(문자열 배열)은 필수입니다. (인스타그램 해시태그 URL 또는 태그명)" });
+  }
+
+  try {
+    const rawItems = await runApidojoInstagramHashtagScraper({
+      apifyToken: ENV.APIFY_TOKEN,
+      startUrls,
+      maxItems: 100,
+    });
+
+    const mapped = (rawItems ?? [])
+      .filter((it: any) => it?.isVideo === true)
+      .map((it: any) => ({
+        id: pickAnyString(it?.id) ?? null,
+        url: pickAnyString(it?.url) ?? null,
+        createdAt: pickAnyString(it?.createdAt) ?? null,
+        likeCount: pickAnyNumber(it?.likeCount) ?? null,
+        commentCount: pickAnyNumber(it?.commentCount) ?? null,
+        caption: pickAnyString(it?.caption) ?? null,
+        "owner.username": pickAnyString(it?.owner?.username, it?.["owner.username"]) ?? null,
+        "video.url": pickAnyString(it?.video?.url, it?.["video.url"]) ?? null,
+        "video.playCount": pickAnyNumber(it?.video?.playCount, it?.["video.playCount"]) ?? null,
+        "image.url": pickAnyString(it?.image?.url, it?.["image.url"]) ?? null,
+      }));
+
+    const seen = new Set<string>();
+    const items = mapped.filter((it: any) => {
+      const key = (it.url ?? it["video.url"] ?? it.id ?? "").toString().trim() || `fallback-${seen.size}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+    return res.json({ count: items.length, items });
+  } catch (e: any) {
+    return res.status(500).json({ error: e?.message || "Apify fetch failed" });
+  }
+}
+
 /** 썸네일 + 제품 이미지 합성만 수행 (Sorisori Image Generations). 단계별 플로우에서 1단계로 호출. */
 export async function postGenerateCompositeImage(req: any, res: any) {
   if (!ENV.SORISORI_API_KEY) {
@@ -349,7 +427,22 @@ export async function postGenerateCompositeImage(req: any, res: any) {
       fileName: typeof item?.fileName === "string" && item.fileName.trim() ? item.fileName.trim() : `product-${index + 1}`,
     }))
     .filter((item: { base64: string; mimeType: string; fileName: string }) => item.base64);
+
+  const rawBrandLogoImage = body.brandLogoImage;
+  const brandLogoImageCandidate =
+    rawBrandLogoImage && typeof rawBrandLogoImage === "object"
+      ? {
+          base64: typeof rawBrandLogoImage?.base64 === "string" ? rawBrandLogoImage.base64.trim() : "",
+          mimeType: typeof rawBrandLogoImage?.mimeType === "string" ? rawBrandLogoImage.mimeType.trim() : undefined,
+          fileName: typeof rawBrandLogoImage?.fileName === "string" ? rawBrandLogoImage.fileName.trim() : undefined,
+        }
+      : undefined;
+  const brandLogoImage =
+    brandLogoImageCandidate && typeof brandLogoImageCandidate.base64 === "string" && brandLogoImageCandidate.base64.trim()
+      ? brandLogoImageCandidate
+      : undefined;
   const aspectRatio = typeof body.aspectRatio === "string" ? body.aspectRatio.trim() : "9:16";
+  const productDescription = typeof body.productDescription === "string" ? body.productDescription.trim() : "";
 
   if (!thumbnailImageUrl) {
     return res.status(400).json({ error: "thumbnailImageUrl이 필요합니다." });
@@ -362,9 +455,11 @@ export async function postGenerateCompositeImage(req: any, res: any) {
   const composite = await compositeThumbnailWithProduct({
     thumbnailImageUrl,
     productImages,
+    brandLogoImage,
     apiKey: ENV.SORISORI_API_KEY,
     baseUrl: ENV.SORISORI_API_BASE,
     aspectRatio: aspectRatio || "9:16",
+    productDescription: productDescription || undefined,
   });
 
   if (!composite) {
@@ -446,7 +541,8 @@ export async function postGenerateVideoPrompt(req: any, res: any) {
       productDescription: productDescription || undefined,
       apiKey: ENV.GOOGLE_GENAI_API_KEY,
     });
-    return res.json({ prompt });
+    const promptClamped = clampVideoPromptToSorisoriLimit(prompt, GEMINI_VIDEO_PROMPT_RETURN_MAX_CHARS);
+    return res.json({ prompt: promptClamped });
   } catch (e: any) {
     const msg = e?.message || "Gemini 요청 실패";
     return res.status(502).json({ error: msg });
@@ -475,24 +571,6 @@ function toNonEmptyString(v: unknown): string | null {
   return s || null;
 }
 
-const MAX_VIDEO_PROMPT_LENGTH = 2500;
-
-function normalizeVideoPrompt(raw: string): string {
-  const compact = raw
-    .replace(/\r\n/g, "\n")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  if (compact.length <= MAX_VIDEO_PROMPT_LENGTH) return compact;
-
-  const sliced = compact.slice(0, MAX_VIDEO_PROMPT_LENGTH);
-  const cutCandidates = [sliced.lastIndexOf("\n"), sliced.lastIndexOf(". "), sliced.lastIndexOf("! "), sliced.lastIndexOf("? ")];
-  const cutIndex = Math.max(...cutCandidates);
-  const safe = cutIndex >= 1800 ? sliced.slice(0, cutIndex + 1).trim() : sliced.trim();
-  return safe.slice(0, MAX_VIDEO_PROMPT_LENGTH).trim();
-}
-
 export async function postVideoGeneration(req: any, res: any) {
   const { base, apiKey } = getSorisoriConfig();
   if (!apiKey) {
@@ -501,25 +579,23 @@ export async function postVideoGeneration(req: any, res: any) {
 
   const body = req?.body ?? {};
   const rawPrompt = toNonEmptyString(body.prompt);
-  const prompt = rawPrompt ? normalizeVideoPrompt(rawPrompt) : null;
+  const prompt = rawPrompt ? clampVideoPromptToSorisoriLimit(rawPrompt, SORISORI_VIDEO_PROMPT_MAX_CHARS) : null;
   if (!prompt) {
     return res.status(400).json({ error: "prompt는 필수입니다." });
   }
 
   const form = new FormData();
   form.append("prompt", prompt);
-  form.append("provider", toNonEmptyString(body.provider) ?? "kling");
-  form.append("model", toNonEmptyString(body.model) ?? "kling-v3");
   form.append("size", toNonEmptyString(body.size) ?? "9:16");
   form.append("seconds", toNonEmptyString(body.seconds) ?? "5");
   form.append("numVideos", String(body.numVideos ?? 1));
 
   const label = toNonEmptyString(body.label);
   if (label) form.append("label", label);
-  const negativePrompt = toNonEmptyString(body.negativePrompt);
-  if (negativePrompt) form.append("negativePrompt", negativePrompt);
+  const rawElementsEarly = body.elementImageFiles;
+
   const inputImageUrl = toNonEmptyString(body.inputImageUrl);
-  if (inputImageUrl) form.append("inputImageUrl", inputImageUrl);
+  if (inputImageUrl) form.append("startFrameImageUrl", inputImageUrl);
 
   const imageFileBase64 = typeof body.imageFileBase64 === "string" ? body.imageFileBase64.trim() : "";
   const imageFileMimeType = typeof body.imageFileMimeType === "string" ? body.imageFileMimeType.trim().toLowerCase() : "";
@@ -529,15 +605,35 @@ export async function postVideoGeneration(req: any, res: any) {
       if (buf.length > 0) {
         const mime = imageFileMimeType || "image/jpeg";
         const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
-        form.append("imageFile", new Blob([buf], { type: mime }), `image.${ext}`);
+        form.append("startFrameImageFile", new Blob([buf], { type: mime }), `start-frame.${ext}`);
       }
     } catch (_) {
       // ignore invalid base64
     }
   }
 
+  /** Sorisori: imageFiles — 최대 6장 (multipart 동일 필드명 반복). */
+  const rawElements = rawElementsEarly;
+  if (Array.isArray(rawElements)) {
+    const max = Math.min(6, rawElements.length);
+    for (let i = 0; i < max; i++) {
+      const item = rawElements[i] as { base64?: string; mimeType?: string } | null | undefined;
+      const b64 = typeof item?.base64 === "string" ? item.base64.trim() : "";
+      if (!b64) continue;
+      try {
+        const buf = Buffer.from(b64, "base64");
+        if (buf.length === 0) continue;
+        const mime = (typeof item?.mimeType === "string" ? item.mimeType.trim().toLowerCase() : "") || "image/jpeg";
+        const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
+        form.append("imageFiles", new Blob([buf], { type: mime }), `image-${i + 1}.${ext}`);
+      } catch (_) {
+        // skip invalid
+      }
+    }
+  }
+
   try {
-    const upstream = await fetch(`${base}/api/v1/video/generations`, {
+    const upstream = await fetch(`${base}/api/v1/video/generations/multi-image`, {
       method: "POST",
       headers: {
         "X-API-KEY": apiKey,
